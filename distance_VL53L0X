@@ -1,5 +1,4 @@
-// ESP32 + VL53L0X (Pololu lib) -> MQTT (Home Assistant discovery) with stats
-// Boards: ESP32 (Arduino core)
+// ESP32 + VL53L0X (Pololu lib) -> MQTT (Home Assistant) with stats + Bootstrap Web UI
 // Libs: "VL53L0X by Pololu", "PubSubClient"
 // Wiring: VL53L0X → 3V3, GND, SDA=21, SCL=22
 
@@ -9,122 +8,239 @@
 #include <VL53L0X.h>
 #include <math.h>
 #include <Preferences.h>
-
-VL53L0X lox;
-Preferences prefs;
-
-// ── USER SETTINGS ──────────────────────────────────────────────────────────────
-const char* WIFI_SSID     = "xxx";
-const char* WIFI_PASSWORD = "xxx";
-
-const char* MQTT_HOST = "192.168.178.9999";
-const uint16_t MQTT_PORT = 1883;
-const char* MQTT_USER = "xxx";
-const char* MQTT_PASS = "xxx";
-
-const char* DEVICE_ID = "esp32_vl53l0x_1";
-
-// publish every 0.5 s; window of 20 samples ≈ 10 s
-const uint32_t PUBLISH_INTERVAL_MS = 500;
-const uint8_t  WINDOW_SAMPLES = 20;
-const uint16_t INVALID_MM = 8190;
-
-const int I2C_SDA = 21;
-const int I2C_SCL = 22;
-// ───────────────────────────────────────────────────────────────────────────────
+#include <WebServer.h>
 
 #define LOG(...) Serial.printf(__VA_ARGS__)
+const uint16_t INVALID_MM = 8190;
+const int I2C_SDA = 21;
+const int I2C_SCL = 22;
 
+// ── Wi-Fi (static; edit once, rest via UI) ────────────────────────────────────
+const char* WIFI_SSID     = "ssid";
+const char* WIFI_PASSWORD = "password";
+
+// ── Runtime settings (persisted in NVS) ───────────────────────────────────────
+String  deviceId   = "esp32_vl53l0x_1";
+String  mqttHost   = "192.168.178.9999";
+uint16_t mqttPort  = 1883;
+String  mqttUser   = "username";
+String  mqttPass   = "password";
+
+uint32_t publishIntervalMs = 500;   // UI adjustable
+uint8_t  windowSamples      = 20;    // UI adjustable
+int16_t  offset_mm          = 0;     // UI adjustable
+
+// VL53 tuning (UI adjustable)
+float    signalRateLimit    = 0.10f; // Mcps
+uint8_t  preVcsel           = 18;    // 14/16/18
+uint8_t  finVcsel           = 14;    // 10/12/14
+uint32_t timingBudgetUs     = 200000;
+
+const uint8_t MAX_WINDOW_SAMPLES = 120;
+
+// ── Objects ───────────────────────────────────────────────────────────────────
+Preferences prefs;
+VL53L0X lox;
 WiFiClient wifiClient;
 PubSubClient mqtt(wifiClient);
+WebServer web(80);
 
-String topic_state;
-String topic_avail;
+// MQTT topics
+String topic_state, topic_avail;
+String t_stat_last, t_stat_std, t_stat_min, t_stat_max, t_stat_valid_pct;
+String t_cnt_samples, t_cnt_valid, t_cnt_invalid, t_cnt_timeout, t_cnt_8190;
 
-unsigned long lastPub = 0;
+// State
 bool discoverySent = false;
+String lastError = "";
+unsigned long lastPub = 0;
 
-int16_t offset_mm = 0; // applied to every reading
+// backoff timers (non-blocking)
+unsigned long lastWifiAttempt = 0, wifiBackoffMs = 1000;
+unsigned long lastMqttAttempt = 0, mqttBackoffMs = 1000;
 
 // moving window
-float ring[WINDOW_SAMPLES];
+float ringBuf[MAX_WINDOW_SAMPLES];
 uint8_t ringIndex = 0;
 bool ringFilled = false;
-float sumValid = 0.0f;
-float sumSqValid = 0.0f;
+float sumValid = 0.0f, sumSqValid = 0.0f;
 uint8_t countValid = 0;
 float lastSample = NAN;
 
 // lifetime counters
-uint32_t totalSamples = 0;
-uint32_t totalValid = 0;
-uint32_t totalInvalid = 0;
-uint32_t totalTimeouts = 0;
-uint32_t totalInvalid8190 = 0;
+uint32_t totalSamples = 0, totalValid = 0, totalInvalid = 0, totalTimeouts = 0, totalInvalid8190 = 0;
 
-// stat topics
-String t_stat_last, t_stat_std, t_stat_min, t_stat_max, t_stat_valid_pct;
-String t_cnt_samples, t_cnt_valid, t_cnt_invalid, t_cnt_timeout, t_cnt_8190;
-
-void i2cScan() {
-  LOG("I2C scan start\n");
-  byte found = 0;
-  for (byte addr = 1; addr < 127; addr++) {
-    Wire.beginTransmission(addr);
-    if (Wire.endTransmission() == 0) {
-      LOG("I2C device at 0x%02X\n", addr);
-      found++;
-      delay(2);
-    }
-  }
-  LOG("I2C scan done. Found %u device(s)\n", found);
+// ── Helpers: window, topics, HW, math ─────────────────────────────────────────
+void clampWindow() {
+  if (windowSamples < 1) windowSamples = 1;
+  if (windowSamples > MAX_WINDOW_SAMPLES) windowSamples = MAX_WINDOW_SAMPLES;
 }
-
-void initVL53() {
-  lox.setTimeout(500);
-  if (!lox.init()) {
-    LOG("VL53L0X init failed\n");
-    while (1) delay(500);
-  }
-  // Long-range mode
-  lox.setSignalRateLimit(0.10f); // default 0.25
-  lox.setVcselPulsePeriod(VL53L0X::VcselPeriodPreRange, 18);  // default 14
-  lox.setVcselPulsePeriod(VL53L0X::VcselPeriodFinalRange, 14); // default 10
-  lox.setMeasurementTimingBudget(200000); // 200 ms
-  LOG("VL53 long-range set\n");
+void resetWindow() {
+  clampWindow();
+  for (uint8_t i = 0; i < MAX_WINDOW_SAMPLES; i++) ringBuf[i] = NAN;
+  ringIndex = 0; ringFilled = false; sumValid = 0; sumSqValid = 0; countValid = 0; lastSample = NAN;
 }
-
 void addSample(float v) {
-  float old = ring[ringIndex];
+  float old = ringBuf[ringIndex];
   if (!isnan(old)) { sumValid -= old; sumSqValid -= old*old; if (countValid) countValid--; }
-  ring[ringIndex] = v;
-  if (!isnan(v))   { sumValid += v;  sumSqValid += v*v;      countValid++;  }
-  ringIndex = (ringIndex + 1) % WINDOW_SAMPLES;
+  ringBuf[ringIndex] = v;
+  if (!isnan(v))     { sumValid += v;  sumSqValid += v*v;    countValid++; }
+  ringIndex = (ringIndex + 1) % windowSamples;
   if (ringIndex == 0) ringFilled = true;
 }
-
 float getAverage() {
   if (countValid == 0) return NAN;
   return sumValid / (float)countValid;
 }
-
 float getStdDev() {
   if (countValid <= 1) return NAN;
   float mean = sumValid / (float)countValid;
   float var  = (sumSqValid / (float)countValid) - mean*mean;
   return var > 0 ? sqrtf(var) : 0.0f;
 }
-
 void getMinMax(float &mn, float &mx) {
   mn = NAN; mx = NAN;
-  for (uint8_t i = 0; i < WINDOW_SAMPLES; i++) {
-    float v = ring[i];
+  for (uint8_t i = 0; i < windowSamples; i++) {
+    float v = ringBuf[i];
     if (isnan(v)) continue;
     if (isnan(mn) || v < mn) mn = v;
     if (isnan(mx) || v > mx) mx = v;
   }
 }
+void rebuildTopics() {
+  topic_state = "sensors/" + deviceId + "/distance_avg";
+  topic_avail = "sensors/" + deviceId + "/status";
+  t_stat_last      = "sensors/" + deviceId + "/stats/last_mm";
+  t_stat_std       = "sensors/" + deviceId + "/stats/std_mm";
+  t_stat_min       = "sensors/" + deviceId + "/stats/min_mm";
+  t_stat_max       = "sensors/" + deviceId + "/stats/max_mm";
+  t_stat_valid_pct = "sensors/" + deviceId + "/stats/valid_pct";
+  t_cnt_samples    = "sensors/" + deviceId + "/stats/samples_total";
+  t_cnt_valid      = "sensors/" + deviceId + "/stats/valid_total";
+  t_cnt_invalid    = "sensors/" + deviceId + "/stats/invalid_total";
+  t_cnt_timeout    = "sensors/" + deviceId + "/stats/timeout_total";
+  t_cnt_8190       = "sensors/" + deviceId + "/stats/invalid8190_total";
+  discoverySent = false;
+}
+void i2cScan() {
+  byte found = 0;
+  for (byte addr = 1; addr < 127; addr++) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) { LOG("I2C device at 0x%02X\n", addr); found++; delay(2); }
+  }
+  LOG("I2C scan done. Found %u device(s)\n", found);
+}
+void applyVL53Settings() {
+  lox.setSignalRateLimit(signalRateLimit);
+  lox.setVcselPulsePeriod(VL53L0X::VcselPeriodPreRange, preVcsel);
+  lox.setVcselPulsePeriod(VL53L0X::VcselPeriodFinalRange, finVcsel);
+  lox.setMeasurementTimingBudget(timingBudgetUs);
+}
+void initVL53() {
+  lox.setTimeout(500);
+  if (!lox.init()) { lastError = "VL53 init failed"; LOG("%s\n", lastError.c_str()); }
+  else { applyVL53Settings(); LOG("VL53 long-range set\n"); }
+}
+void takeSample() {
+  uint16_t d = lox.readRangeSingleMillimeters();
+  totalSamples++;
+  if (lox.timeoutOccurred()) { totalTimeouts++; totalInvalid++; addSample(NAN); return; }
+  if (d == INVALID_MM)       { totalInvalid8190++; totalInvalid++; addSample(NAN); return; }
+  float sample = fmaxf(0.0f, (float)d + offset_mm);
+  lastSample = sample; totalValid++; addSample(sample);
+}
 
+// ── MQTT (non-blocking connect with backoff) ──────────────────────────────────
+void sendDiscoverySensor(const String &uniq, const String &name,
+                         const String &stat_t, const char* unit,
+                         const char* dev_cla, const char* stat_cla) {
+  String payload = "{";
+  payload += "\"name\":\"" + name + "\",";
+  payload += "\"uniq_id\":\"" + deviceId + "_" + uniq + "\",";
+  payload += "\"stat_t\":\"" + stat_t + "\",";
+  if (unit && unit[0]) payload += "\"unit_of_meas\":\"" + String(unit) + "\",";
+  if (dev_cla && dev_cla[0]) payload += "\"dev_cla\":\"" + String(dev_cla) + "\",";
+  if (stat_cla && stat_cla[0]) payload += "\"stat_cla\":\"" + String(stat_cla) + "\",";
+  payload += "\"avty_t\":\"" + topic_avail + "\",\"pl_avail\":\"online\",\"pl_not_avail\":\"offline\",";
+  payload += "\"dev\":{\"ids\":[\"" + deviceId + "\"],\"name\":\"" + deviceId + "\",\"mf\":\"ST\",\"mdl\":\"VL53L0X\"}}";
+  String cfgTopic = "homeassistant/sensor/" + deviceId + "_" + uniq + "/config";
+  mqtt.publish(cfgTopic.c_str(), payload.c_str(), true);
+}
+void sendDiscovery() {
+  sendDiscoverySensor("distance_avg","Distance Avg", topic_state, "mm", "distance", "measurement");
+  sendDiscoverySensor("last_mm",     "Last Distance",     t_stat_last, "mm", "distance", "measurement");
+  sendDiscoverySensor("std_mm",      "Distance StdDev",   t_stat_std,  "mm", "distance", "measurement");
+  sendDiscoverySensor("min_mm",      "Distance Min",      t_stat_min,  "mm", "distance", "measurement");
+  sendDiscoverySensor("max_mm",      "Distance Max",      t_stat_max,  "mm", "distance", "measurement");
+  sendDiscoverySensor("valid_pct",   "Valid % (window)",  t_stat_valid_pct, "%", "", "measurement");
+  sendDiscoverySensor("samples_total","Samples Total",    t_cnt_samples, "", "", "total_increasing");
+  sendDiscoverySensor("valid_total",  "Valid Total",      t_cnt_valid,   "", "", "total_increasing");
+  sendDiscoverySensor("invalid_total","Invalid Total",    t_cnt_invalid, "", "", "total_increasing");
+  sendDiscoverySensor("timeout_total","Timeout Total",    t_cnt_timeout, "", "", "total_increasing");
+  sendDiscoverySensor("invalid8190_total","Invalid 8190 Total", t_cnt_8190, "", "", "total_increasing");
+  discoverySent = true;
+}
+void attemptMqttConnectOnce() {
+  mqtt.setServer(mqttHost.c_str(), mqttPort);
+  String clientId = "esp32-" + deviceId;
+  if (mqtt.connect(clientId.c_str(), mqttUser.c_str(), mqttPass.c_str(),
+                   topic_avail.c_str(), 0, true, "offline")) {
+    mqtt.publish(topic_avail.c_str(), "online", true);
+    mqttBackoffMs = 1000;
+    lastError = "";
+    if (!discoverySent) sendDiscovery();
+  } else {
+    lastError = "MQTT state " + String(mqtt.state());
+  }
+}
+void safePublish(const String& topic, const char* payload, bool retained=true) {
+  if (!mqtt.connected()) return;
+  mqtt.publish(topic.c_str(), payload, retained);
+}
+void publishStatsAndAvg() {
+  float avg = getAverage();
+  float sd  = getStdDev();
+  float mn, mx; getMinMax(mn, mx);
+  float denom = ringFilled ? windowSamples : ringIndex;
+
+  if (!isnan(lastSample)) { char b[24]; dtostrf(lastSample, 0, 1, b); safePublish(t_stat_last, b); }
+  if (!isnan(sd))         { char b[24]; dtostrf(sd,        0, 1, b); safePublish(t_stat_std,  b); }
+  if (!isnan(mn))         { char b[24]; dtostrf(mn,        0, 1, b); safePublish(t_stat_min,  b); }
+  if (!isnan(mx))         { char b[24]; dtostrf(mx,        0, 1, b); safePublish(t_stat_max,  b); }
+  if (denom > 0)          { char b[24]; dtostrf(100.0f * countValid / denom, 0, 1, b); safePublish(t_stat_valid_pct, b); }
+
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%u", totalSamples);     safePublish(t_cnt_samples, buf);
+  snprintf(buf, sizeof(buf), "%u", totalValid);       safePublish(t_cnt_valid,   buf);
+  snprintf(buf, sizeof(buf), "%u", totalInvalid);     safePublish(t_cnt_invalid, buf);
+  snprintf(buf, sizeof(buf), "%u", totalTimeouts);    safePublish(t_cnt_timeout, buf);
+  snprintf(buf, sizeof(buf), "%u", totalInvalid8190); safePublish(t_cnt_8190,    buf);
+
+  if (isnan(avg)) safePublish(topic_state, "NaN");
+  else { char b[24]; dtostrf(avg, 0, 1, b); safePublish(topic_state, b); }
+}
+
+// ── Connectivity supervisor (non-blocking) ────────────────────────────────────
+void ensureConnectivity() {
+  unsigned long now = millis();
+
+  if (WiFi.status() != WL_CONNECTED && now - lastWifiAttempt >= wifiBackoffMs) {
+    WiFi.disconnect(true, true);
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    lastWifiAttempt = now;
+    wifiBackoffMs = min(wifiBackoffMs * 2, 60000UL);
+  }
+  if (WiFi.status() == WL_CONNECTED && !mqtt.connected() && now - lastMqttAttempt >= mqttBackoffMs) {
+    attemptMqttConnectOnce();
+    lastMqttAttempt = now;
+    if (mqtt.connected()) mqttBackoffMs = 1000;
+    else                  mqttBackoffMs = min(mqttBackoffMs * 2, 60000UL);
+  }
+  mqtt.loop();
+}
+
+// ── Calibration ───────────────────────────────────────────────────────────────
 int16_t calibrateOffset(uint16_t ref_mm) {
   const uint16_t N = 100;
   uint32_t sum = 0; uint16_t ok = 0;
@@ -133,196 +249,302 @@ int16_t calibrateOffset(uint16_t ref_mm) {
     if (!lox.timeoutOccurred() && d != INVALID_MM) { sum += d; ok++; }
     delay(10);
   }
-  if (!ok) { LOG("Cal failed: no valid samples\n"); return INT16_MIN; }
+  if (!ok) return INT16_MIN;
   float mean = (float)sum / ok;
   int16_t off = (int16_t)((int32_t)ref_mm - (int32_t)lroundf(mean));
   prefs.putShort("offset", off);
   offset_mm = off;
-  LOG("Cal done: ref=%u mm, mean=%.0f mm, offset=%d mm (saved)\n", ref_mm, mean, off);
   return off;
 }
 
-void takeSample() {
-  uint16_t d = lox.readRangeSingleMillimeters();
-  totalSamples++;
-
-  if (lox.timeoutOccurred()) {
-    totalTimeouts++; totalInvalid++;
-    LOG("Sample timeout\n");
-    addSample(NAN);
-    return;
+// ── Web UI: pages, API, handlers ─────────────────────────────────────────────
+String htmlEsc(const String& s) {
+  String o; o.reserve(s.length()+8);
+  for (char c: s) {
+    if (c=='&') o += "&amp;";
+    else if (c=='<') o += "&lt;";
+    else if (c=='>') o += "&gt;";
+    else if (c=='"') o += "&quot;";
+    else o += c;
   }
-  if (d == INVALID_MM) {
-    totalInvalid8190++; totalInvalid++;
-    LOG("Sample invalid (d=%u)\n", d);
-    addSample(NAN);
-    return;
+  return o;
+}
+String page() {
+  String ip = WiFi.localIP().toString();
+  String wifiState = (WiFi.status()==WL_CONNECTED) ? "Connected" : "Disconnected";
+  String mqttState = mqtt.connected() ? "Connected" : ("Disconnected " + lastError);
+  String p;
+  p.reserve(8000);
+  p += F("<!doctype html><html><head><meta name=viewport content='width=device-width,initial-scale=1'>"
+         "<link href='https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css' rel=stylesheet>"
+         "<title>ESP32 VL53L0X</title></head><body class='bg-light'>");
+  p += F("<div class='container py-4'><h2 class='mb-3'>ESP32 VL53L0X</h2>");
+  // Status cards
+  p += F("<div class='row g-3'>");
+  p += "<div class='col-md-4'><div class='card'><div class='card-body'><h6 class='card-title'>Network</h6>"
+       "<div>IP: <span id=ip>"+ip+"</span></div>"
+       "<div>Wi-Fi: <span id=wifi_state>"+wifiState+"</span> <span id=rssi></span></div>"
+       "<div>MQTT: <span id=mqtt_state>"+htmlEsc(mqttState)+"</span></div>"
+       "<div>Uptime: <span id=uptime></span></div>"
+       "</div></div></div>";
+  p += F("<div class='col-md-8'><div class='card'><div class='card-body'><h6 class='card-title'>Window stats</h6>"
+         "<div class='row'><div class='col'>Avg: <b id=avg>–</b> mm</div>"
+         "<div class='col'>StdDev: <b id=sd>–</b> mm</div>"
+         "<div class='col'>Min: <b id=min>–</b> mm</div>"
+         "<div class='col'>Max: <b id=max>–</b> mm</div>"
+         "<div class='col'>Valid%: <b id=valid>–</b>%</div></div>"
+         "<div class='mt-2'>Last: <b id=last>–</b> mm</div>"
+         "<div class='mt-2'>Samples total: <span id=tot></span> | Valid: <span id=v></span> | Invalid: <span id=inv></span> | Timeouts: <span id=to></span> | 8190: <span id=i8190></span></div>"
+         "</div></div></div>");
+  p += F("</div>");
+
+   // Config form
+  p += F("<form class='mt-4' method=POST action=/save><div class='card'><div class='card-body'>"
+         "<h6 class='card-title'>Settings</h6><div class='row g-3'>");
+
+  p += "<div class='col-md-3'><label class='form-label'>Publish interval (ms)</label>"
+       "<input class='form-control' name=pub type=number min=100 max=60000 step=50 value="+String(publishIntervalMs)+"></div>";
+  p += "<div class='col-md-3'><label class='form-label'>Window samples</label>"
+       "<input class='form-control' name=win type=number min=1 max=120 value="+String(windowSamples)+"></div>";
+  p += "<div class='col-md-3'><label class='form-label'>Offset (mm)</label>"
+       "<input class='form-control' name=off type=number min=-2000 max=2000 value="+String(offset_mm)+"></div>";
+
+  p += "<div class='col-md-3'><label class='form-label'>Signal rate limit (Mcps)</label>"
+       "<input class='form-control' name=sr type=number step=0.01 min=0.05 max=1 value="+String(signalRateLimit,2)+"></div>";
+  p += "<div class='col-md-3'><label class='form-label'>Timing budget (µs)</label>"
+       "<input class='form-control' name=tb type=number min=20000 max=500000 step=1000 value="+String(timingBudgetUs)+"></div>";
+  p += "<div class='col-md-3'><label class='form-label'>Pre VCSEL period</label>"
+       "<input class='form-control' name=pre type=number min=12 max=18 step=2 value="+String(preVcsel)+"></div>";
+  p += "<div class='col-md-3'><label class='form-label'>Final VCSEL period</label>"
+       "<input class='form-control' name=fin type=number min=8 max=14 step=2 value="+String(finVcsel)+"></div>";
+
+  p += "<div class='col-md-4'><label class='form-label'>MQTT host</label>"
+       "<input class='form-control' name=mh type=text value='"+htmlEsc(mqttHost)+"'></div>";
+  p += "<div class='col-md-2'><label class='form-label'>MQTT port</label>"
+       "<input class='form-control' name=mp type=number min=1 max=65535 value="+String(mqttPort)+"></div>";
+  p += "<div class='col-md-3'><label class='form-label'>MQTT user</label>"
+       "<input class='form-control' name=mu type=text value='"+htmlEsc(mqttUser)+"'></div>";
+  p += "<div class='col-md-3'><label class='form-label'>MQTT password</label>"
+       "<input class='form-control' name=mpw type=password value='"+htmlEsc(mqttPass)+"'></div>";
+  p += "<div class='col-md-4'><label class='form-label'>Device ID</label>"
+       "<input class='form-control' name=did type=text value='"+htmlEsc(deviceId)+"'></div>";
+
+  p += F("</div><div class='mt-3'><button class='btn btn-primary'>Save</button> "
+         "<a class='btn btn-secondary' href='/test/publish'>Test publish</a> "
+         "<a class='btn btn-outline-danger' href='/restart' onclick='return confirm(\"Restart ESP32?\")'>Restart</a></div>"
+         "</div></div></form>");
+
+  // Cal & reset
+  p += F("<div class='row mt-3 g-3'><div class='col-md-6'><div class='card'><div class='card-body'>"
+         "<h6 class='card-title'>Calibration</h6>"
+         "<form method=POST action=/cal class='row g-2'><div class='col-auto'>"
+         "<input class='form-control' name=ref type=number min=10 max=4000 step=1 placeholder='Reference mm'></div>"
+         "<div class='col-auto'><button class='btn btn-warning'>Calibrate</button></div></form>"
+         "</div></div></div>"
+         "<div class='col-md-6'><div class='card'><div class='card-body'>"
+         "<h6 class='card-title'>Counters</h6>"
+         "<form method=POST action=/reset><button class='btn btn-outline-secondary'>Reset window & counters</button></form>"
+         "</div></div></div></div>");
+
+  // Manual
+  p += F("<div class='card mt-4'><div class='card-body'><h6 class='card-title'>Manual</h6>"
+         "<p><b>What it does:</b> The sensor samples distance, applies a saved offset, keeps a moving window, and publishes the window <i>average</i> plus stats to MQTT for Home Assistant discovery.</p>"
+         "<ul>"
+         "<li><b>Invalid reads:</b> raw value 8190 or a timeout are treated as invalid and excluded from stats.</li>"
+         "<li><b>Window:</b> size = <i>Window samples</i>. Valid%% is valid/total in the current window.</li>"
+         "<li><b>Publish interval:</b> loop cadence. Do not set faster than your VL53 timing budget allows.</li>"
+         "<li><b>Calibration:</b> place a matte target at a known distance in mm, enter value, press Calibrate. Offset is saved.</li>"
+         "<li><b>MQTT:</b> topics are under <code>sensors/&lt;DeviceID&gt;/...</code>. Changing MQTT settings does not block the device. It retries with exponential backoff.</li>"
+         "<li><b>Discovery:</b> sent when MQTT first connects; re-sent if Device ID changes.</li>"
+         "</ul>"
+         "<p><b>Safety:</b> Wrong MQTT host/user/pass will not freeze the loop. The web UI stays responsive. The device keeps sampling and showing live stats.</p>"
+         "</div></div>");
+
+  // Footer and JS
+  p += F("<p class='text-muted mt-3'>Open-source style demo UI. No auth. Use on trusted LAN.</p></div>"
+         "<script>"
+         "function fmt(n){return (n===null||n===undefined)?'–':n;}"
+         "async function tick(){"
+           "try{const r=await fetch('/api/status'); if(!r.ok) return;"
+           "const s=await r.json();"
+           "document.getElementById('ip').textContent=s.ip;"
+           "document.getElementById('wifi_state').textContent=s.wifi;"
+           "document.getElementById('rssi').textContent=s.rssi!==null?(' ('+s.rssi+' dBm)'):'';"
+           "document.getElementById('mqtt_state').textContent=s.mqtt;"
+           "document.getElementById('uptime').textContent=s.uptime;"
+           "document.getElementById('avg').textContent=s.avg;"
+           "document.getElementById('sd').textContent=s.sd;"
+           "document.getElementById('min').textContent=s.min;"
+           "document.getElementById('max').textContent=s.max;"
+           "document.getElementById('valid').textContent=s.valid_pct;"
+           "document.getElementById('last').textContent=s.last;"
+           "document.getElementById('tot').textContent=s.total;"
+           "document.getElementById('v').textContent=s.valid;"
+           "document.getElementById('inv').textContent=s.invalid;"
+           "document.getElementById('to').textContent=s.timeouts;"
+           "document.getElementById('i8190').textContent=s.inv8190;"
+           "}"
+           "catch(e){}"
+         "}"
+         "setInterval(tick, 1000); tick();"
+         "</script></body></html>");
+  return p;
+}
+String fmtFloatOpt(float x, int dp=1) {
+  if (isnan(x)) return String("NaN");
+  return String(x, dp);
+}
+String msToHMS(unsigned long ms) {
+  unsigned long s = ms/1000;
+  unsigned int h = s/3600; s%=3600;
+  unsigned int m = s/60; s%=60;
+  char b[32]; snprintf(b,sizeof(b),"%02u:%02u:%02lu",h,m,s);
+  return String(b);
+}
+void handleRoot() { web.send(200, "text/html; charset=utf-8", page()); }
+void handleStatus() {
+  float avg = getAverage(), sd = getStdDev(), mn, mx; getMinMax(mn, mx);
+  float denom = ringFilled ? windowSamples : ringIndex;
+  String json = "{";
+  json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
+  json += "\"wifi\":\"" + String(WiFi.status()==WL_CONNECTED ? "Connected" : "Disconnected") + "\",";
+  json += "\"rssi\":" + String(WiFi.status()==WL_CONNECTED ? WiFi.RSSI() : 0) + ",";
+  json += "\"mqtt\":\"" + String(mqtt.connected() ? "Connected" : ("Disconnected " + lastError)) + "\",";
+  json += "\"uptime\":\"" + msToHMS(millis()) + "\",";
+  json += "\"avg\":\"" + fmtFloatOpt(avg) + "\",";
+  json += "\"sd\":\"" + fmtFloatOpt(sd) + "\",";
+  json += "\"min\":\"" + fmtFloatOpt(mn) + "\",";
+  json += "\"max\":\"" + fmtFloatOpt(mx) + "\",";
+  json += "\"valid_pct\":\"" + String(denom>0 ? (100.0f*countValid/denom) : 0.0f, 1) + "\",";
+  json += "\"last\":\"" + fmtFloatOpt(lastSample) + "\",";
+  json += "\"total\":" + String(totalSamples) + ",";
+  json += "\"valid\":" + String(totalValid) + ",";
+  json += "\"invalid\":" + String(totalInvalid) + ",";
+  json += "\"timeouts\":" + String(totalTimeouts) + ",";
+  json += "\"inv8190\":" + String(totalInvalid8190);
+  json += "}";
+  web.send(200, "application/json", json);
+}
+void handleSave() {
+  if (web.hasArg("pub")) publishIntervalMs = (uint32_t) web.arg("pub").toInt();
+  if (web.hasArg("win")) windowSamples      = (uint8_t)  constrain(web.arg("win").toInt(), 1, MAX_WINDOW_SAMPLES);
+  if (web.hasArg("off")) offset_mm          = (int16_t)  constrain(web.arg("off").toInt(), -2000, 2000);
+  if (web.hasArg("sr"))  signalRateLimit    = web.arg("sr").toFloat();
+  if (web.hasArg("tb"))  timingBudgetUs     = (uint32_t) web.arg("tb").toInt();
+  if (web.hasArg("pre")) preVcsel           = (uint8_t)  web.arg("pre").toInt();
+  if (web.hasArg("fin")) finVcsel           = (uint8_t)  web.arg("fin").toInt();
+  String oldHost = mqttHost, oldUser = mqttUser, oldPass = mqttPass, oldDid = deviceId; uint16_t oldPort = mqttPort;
+  if (web.hasArg("mh"))  mqttHost = web.arg("mh");
+  if (web.hasArg("mp"))  mqttPort = (uint16_t) web.arg("mp").toInt();
+  if (web.hasArg("mu"))  mqttUser = web.arg("mu");
+  if (web.hasArg("mpw")) mqttPass = web.arg("mpw");
+  if (web.hasArg("did")) deviceId = web.arg("did");
+
+  prefs.putULong("pub_ms", publishIntervalMs);
+  prefs.putUChar("win",    windowSamples);
+  prefs.putShort("offset", offset_mm);
+  prefs.putFloat("sr",     signalRateLimit);
+  prefs.putULong("tb",     timingBudgetUs);
+  prefs.putUChar("pre",    preVcsel);
+  prefs.putUChar("fin",    finVcsel);
+  prefs.putString("mhost", mqttHost);
+  prefs.putUShort("mport", mqttPort);
+  prefs.putString("muser", mqttUser);
+  prefs.putString("mpass", mqttPass);
+  prefs.putString("devid", deviceId);
+
+  applyVL53Settings();
+  resetWindow();
+  if (oldDid != deviceId) rebuildTopics();
+  if (oldHost != mqttHost || oldPort != mqttPort || oldUser != mqttUser || oldPass != mqttPass) {
+    if (mqtt.connected()) mqtt.disconnect();
+    mqttBackoffMs = 1000; lastMqttAttempt = 0; // trigger quick retry
   }
-
-  float raw = (float)d;
-  float sample = fmaxf(0.0f, raw + offset_mm);
-  lastSample = sample;
-  totalValid++;
-  LOG("Sample raw=%.0f mm, off=%d -> %.0f mm\n", raw, offset_mm, sample);
-  addSample(sample);
+  web.sendHeader("Location", "/", true);
+  web.send(302, "text/plain", "Saved");
+}
+void handleCal() {
+  if (!web.hasArg("ref")) { web.send(400, "text/plain", "ref required"); return; }
+  uint16_t ref = (uint16_t) web.arg("ref").toInt();
+  int16_t off = calibrateOffset(ref);
+  if (off == INT16_MIN) web.send(200, "text/plain", "Calibration failed");
+  else web.send(200, "text/plain", "Offset set to " + String(off) + " mm");
+}
+void handleReset() {
+  totalSamples = totalValid = totalInvalid = totalTimeouts = totalInvalid8190 = 0;
+  resetWindow();
+  web.sendHeader("Location", "/", true);
+  web.send(302, "text/plain", "Reset");
+}
+void handleTestPublish() {
+  takeSample();
+  publishStatsAndAvg();
+  web.sendHeader("Location", "/", true);
+  web.send(302, "text/plain", "Published one cycle");
+}
+void handleRestart() {
+  web.send(200, "text/plain", "Restarting...");
+  delay(200);
+  ESP.restart();
 }
 
-void connectWiFi() {
-  if (WiFi.status() == WL_CONNECTED) return;
-  LOG("WiFi connecting to %s\n", WIFI_SSID);
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(400); Serial.write('.');
-    if (millis() - t0 > 20000) { LOG("\nWiFi connect timeout\n"); t0 = millis(); }
-  }
-  LOG("\nWiFi connected. IP: %s RSSI: %d dBm\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
-}
-
-void sendDiscoverySensor(const String &uniq, const String &name,
-                         const String &stat_t, const char* unit,
-                         const char* dev_cla, const char* stat_cla) {
-  String payload = "{";
-  payload += "\"name\":\"" + name + "\",";
-  payload += "\"uniq_id\":\"" + String(DEVICE_ID) + "_" + uniq + "\",";
-  payload += "\"stat_t\":\"" + stat_t + "\",";
-  if (unit && unit[0]) payload += "\"unit_of_meas\":\"" + String(unit) + "\",";
-  if (dev_cla && dev_cla[0]) payload += "\"dev_cla\":\"" + String(dev_cla) + "\",";
-  if (stat_cla && stat_cla[0]) payload += "\"stat_cla\":\"" + String(stat_cla) + "\",";
-  payload += "\"avty_t\":\"" + topic_avail + "\",\"pl_avail\":\"online\",\"pl_not_avail\":\"offline\",";
-  payload += "\"dev\":{\"ids\":[\"" + String(DEVICE_ID) + "\"],\"name\":\"" + String(DEVICE_ID) + "\",\"mf\":\"ST\",\"mdl\":\"VL53L0X\"}}";
-  String cfgTopic = "homeassistant/sensor/" + String(DEVICE_ID) + "_" + uniq + "/config";
-  bool ok = mqtt.publish(cfgTopic.c_str(), payload.c_str(), true);
-  LOG("Discovery %s -> %s\n", uniq.c_str(), ok ? "ok" : "fail");
-}
-
-void sendDiscovery() {
-  // average distance
-  sendDiscoverySensor("distance_avg", "Distance Avg", topic_state, "mm", "distance", "measurement");
-  // window stats
-  sendDiscoverySensor("last_mm",      "Last Distance",     t_stat_last, "mm", "distance", "measurement");
-  sendDiscoverySensor("std_mm",       "Distance StdDev",   t_stat_std,  "mm", "distance", "measurement");
-  sendDiscoverySensor("min_mm",       "Distance Min",      t_stat_min,  "mm", "distance", "measurement");
-  sendDiscoverySensor("max_mm",       "Distance Max",      t_stat_max,  "mm", "distance", "measurement");
-  sendDiscoverySensor("valid_pct",    "Valid % (window)",  t_stat_valid_pct, "%", "", "measurement");
-  // lifetime counters
-  sendDiscoverySensor("samples_total","Samples Total",     t_cnt_samples, "", "", "total_increasing");
-  sendDiscoverySensor("valid_total",  "Valid Total",       t_cnt_valid,   "", "", "total_increasing");
-  sendDiscoverySensor("invalid_total","Invalid Total",     t_cnt_invalid, "", "", "total_increasing");
-  sendDiscoverySensor("timeout_total","Timeout Total",     t_cnt_timeout, "", "", "total_increasing");
-  sendDiscoverySensor("invalid8190_total","Invalid 8190 Total", t_cnt_8190, "", "", "total_increasing");
-  discoverySent = true;
-}
-
-void connectMQTT() {
-  mqtt.setServer(MQTT_HOST, MQTT_PORT);
-  while (!mqtt.connected()) {
-    String clientId = String("esp32-") + DEVICE_ID;
-    LOG("MQTT connecting to %s:%u as %s\n", MQTT_HOST, MQTT_PORT, clientId.c_str());
-    if (mqtt.connect(clientId.c_str(), MQTT_USER, MQTT_PASS, topic_avail.c_str(), 0, true, "offline")) {
-      LOG("MQTT connected\n");
-      mqtt.publish(topic_avail.c_str(), "online", true);
-      if (!discoverySent) sendDiscovery();
-    } else {
-      LOG("MQTT connect failed. state=%d\n", mqtt.state());
-      delay(1500);
-    }
-  }
-}
-
-void ensureConnectivity() {
-  if (WiFi.status() != WL_CONNECTED) { LOG("WiFi dropped. Reconnecting\n"); connectWiFi(); }
-  if (!mqtt.connected())             { LOG("MQTT dropped. Reconnecting\n"); connectMQTT(); }
-  mqtt.loop();
-}
-
-void publishStats() {
-  // window stats
-  float avg = getAverage();
-  float sd  = getStdDev();
-  float mn, mx; getMinMax(mn, mx);
-  float denom = ringFilled ? WINDOW_SAMPLES : ringIndex;
-
-  if (!isnan(lastSample)) { char b[24]; dtostrf(lastSample, 0, 1, b); mqtt.publish(t_stat_last.c_str(), b, true); }
-  if (!isnan(sd))         { char b[24]; dtostrf(sd,        0, 1, b); mqtt.publish(t_stat_std.c_str(),  b, true); }
-  if (!isnan(mn))         { char b[24]; dtostrf(mn,        0, 1, b); mqtt.publish(t_stat_min.c_str(),  b, true); }
-  if (!isnan(mx))         { char b[24]; dtostrf(mx,        0, 1, b); mqtt.publish(t_stat_max.c_str(),  b, true); }
-  if (denom > 0)          { char b[24]; dtostrf(100.0f * countValid / denom, 0, 1, b); mqtt.publish(t_stat_valid_pct.c_str(), b, true); }
-  else                    { mqtt.publish(t_stat_valid_pct.c_str(), "NaN", true); }
-
-  // lifetime counters
-  char buf[16];
-  snprintf(buf, sizeof(buf), "%u", totalSamples);     mqtt.publish(t_cnt_samples.c_str(), buf, true);
-  snprintf(buf, sizeof(buf), "%u", totalValid);       mqtt.publish(t_cnt_valid.c_str(),   buf, true);
-  snprintf(buf, sizeof(buf), "%u", totalInvalid);     mqtt.publish(t_cnt_invalid.c_str(), buf, true);
-  snprintf(buf, sizeof(buf), "%u", totalTimeouts);    mqtt.publish(t_cnt_timeout.c_str(), buf, true);
-  snprintf(buf, sizeof(buf), "%u", totalInvalid8190); mqtt.publish(t_cnt_8190.c_str(),    buf, true);
-
-  // also publish average to main state
-  if (isnan(avg)) mqtt.publish(topic_state.c_str(), "NaN", true);
-  else { char b[24]; dtostrf(avg, 0, 1, b); mqtt.publish(topic_state.c_str(), b, true); }
-}
-
-void sampleAndPublishAverage() {
-  takeSample();      // updates window + counters
-  publishStats();    // publishes avg + stats
-}
-
+// ── Setup / Loop ──────────────────────────────────────────────────────────────
 void setup() {
   Serial.begin(115200); delay(200);
-  LOG("\nBoot %s\n", DEVICE_ID);
 
   prefs.begin("vl53", false);
-  offset_mm = prefs.getShort("offset", 0);
-  LOG("Offset loaded: %d mm\n", offset_mm);
+  publishIntervalMs = prefs.getULong("pub_ms", publishIntervalMs);
+  windowSamples      = prefs.getUChar("win",    windowSamples);
+  offset_mm          = prefs.getShort("offset", offset_mm);
+  signalRateLimit    = prefs.getFloat("sr",     signalRateLimit);
+  timingBudgetUs     = prefs.getULong("tb",     timingBudgetUs);
+  preVcsel           = prefs.getUChar("pre",    preVcsel);
+  finVcsel           = prefs.getUChar("fin",    finVcsel);
+  mqttHost           = prefs.getString("mhost", mqttHost);
+  mqttPort           = prefs.getUShort("mport", mqttPort);
+  mqttUser           = prefs.getString("muser", mqttUser);
+  mqttPass           = prefs.getString("mpass", mqttPass);
+  deviceId           = prefs.getString("devid", deviceId);
 
-  for (uint8_t i = 0; i < WINDOW_SAMPLES; i++) ring[i] = NAN;
+  clampWindow(); resetWindow();
+  rebuildTopics();
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  // Do not block here. Web UI comes up as soon as IP is assigned.
 
   Wire.begin(I2C_SDA, I2C_SCL);
   i2cScan();
   initVL53();
 
-  topic_state = "sensors/" + String(DEVICE_ID) + "/distance_avg";
-  topic_avail = "sensors/" + String(DEVICE_ID) + "/status";
-
-  t_stat_last      = "sensors/" + String(DEVICE_ID) + "/stats/last_mm";
-  t_stat_std       = "sensors/" + String(DEVICE_ID) + "/stats/std_mm";
-  t_stat_min       = "sensors/" + String(DEVICE_ID) + "/stats/min_mm";
-  t_stat_max       = "sensors/" + String(DEVICE_ID) + "/stats/max_mm";
-  t_stat_valid_pct = "sensors/" + String(DEVICE_ID) + "/stats/valid_pct";
-
-  t_cnt_samples    = "sensors/" + String(DEVICE_ID) + "/stats/samples_total";
-  t_cnt_valid      = "sensors/" + String(DEVICE_ID) + "/stats/valid_total";
-  t_cnt_invalid    = "sensors/" + String(DEVICE_ID) + "/stats/invalid_total";
-  t_cnt_timeout    = "sensors/" + String(DEVICE_ID) + "/stats/timeout_total";
-  t_cnt_8190       = "sensors/" + String(DEVICE_ID) + "/stats/invalid8190_total";
-
   mqtt.setBufferSize(1024);
 
-  connectWiFi();
-  connectMQTT();
-
-  LOG("VL53L0X ready (Pololu)\n");
+  // Web routes
+  web.on("/", HTTP_GET, handleRoot);
+  web.on("/api/status", HTTP_GET, handleStatus);
+  web.on("/save", HTTP_POST, handleSave);
+  web.on("/cal",  HTTP_POST, handleCal);
+  web.on("/reset",HTTP_POST, handleReset);
+  web.on("/test/publish", HTTP_GET, handleTestPublish);
+  web.on("/restart", HTTP_GET, handleRestart);
+  web.begin();
 }
 
 void loop() {
+  web.handleClient();
   ensureConnectivity();
 
   if (Serial.available()) {
     String s = Serial.readStringUntil('\n'); s.trim();
-    if (s.startsWith("CAL")) {               // e.g. "CAL 200"
-      uint16_t ref = (uint16_t)s.substring(3).toInt();
-      calibrateOffset(ref);
-    } else if (s.equalsIgnoreCase("OFFSET?")) {
-      LOG("Offset=%d mm\n", offset_mm);
-    }
+    if (s.startsWith("CAL")) { uint16_t ref = (uint16_t) s.substring(3).toInt(); calibrateOffset(ref); }
+    else if (s.equalsIgnoreCase("OFFSET?")) { LOG("Offset=%d mm\n", offset_mm); }
   }
 
   unsigned long now = millis();
-  if (now - lastPub >= PUBLISH_INTERVAL_MS) {
-    if (!discoverySent) sendDiscovery(); // ensure configs exist before first values
-    sampleAndPublishAverage();
+  if (now - lastPub >= publishIntervalMs) {
+    if (mqtt.connected() && !discoverySent) sendDiscovery();
+    takeSample();
+    publishStatsAndAvg();
     lastPub = now;
   }
 }
