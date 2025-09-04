@@ -1,29 +1,30 @@
-// ESP32 + VL53L0X -> MQTT (Home Assistant discovery)
-// Boards: ESP32 using Arduino core
+// ESP32 + VL53L0X (Pololu lib) -> MQTT (Home Assistant discovery) with stats
+// Boards: ESP32 (Arduino core)
 // Libs: "VL53L0X by Pololu", "PubSubClient"
-// Wiring: VL53L0X to ESP32 3V3, GND, SDA=21, SCL=22
+// Wiring: VL53L0X → 3V3, GND, SDA=21, SCL=22
 
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <Wire.h>
 #include <VL53L0X.h>
 #include <math.h>
-VL53L0X lox;
 #include <Preferences.h>
+
+VL53L0X lox;
 Preferences prefs;
-int16_t offset_mm = 0; // applied to every reading
 
 // ── USER SETTINGS ──────────────────────────────────────────────────────────────
-const char* WIFI_SSID     = "ssid";
-const char* WIFI_PASSWORD = "password";
+const char* WIFI_SSID     = "xxx";
+const char* WIFI_PASSWORD = "xxx";
 
-const char* MQTT_HOST = "192.168.178.9999"; // Home Assistant broker
-const uint16_t MQTT_PORT = 1883;        // 1883 for unencrypted
-const char* MQTT_USER = "username";    // or ""
-const char* MQTT_PASS = "password";    // or ""
+const char* MQTT_HOST = "192.168.178.9999";
+const uint16_t MQTT_PORT = 1883;
+const char* MQTT_USER = "xxx";
+const char* MQTT_PASS = "xxx";
 
-const char* DEVICE_ID = "esp32_vl53l0x_1"; // unique per device
-// 3 s interval -> 10 samples ≈ 30 s window
+const char* DEVICE_ID = "esp32_vl53l0x_1";
+
+// publish every 0.5 s; window of 20 samples ≈ 10 s
 const uint32_t PUBLISH_INTERVAL_MS = 500;
 const uint8_t  WINDOW_SAMPLES = 20;
 const uint16_t INVALID_MM = 8190;
@@ -36,85 +37,34 @@ const int I2C_SCL = 22;
 
 WiFiClient wifiClient;
 PubSubClient mqtt(wifiClient);
-// Adafruit_VL53L0X lox = Adafruit_VL53L0X();
 
 String topic_state;
 String topic_avail;
-String topic_cfg;
 
 unsigned long lastPub = 0;
 bool discoverySent = false;
 
-// moving average ring buffer
+int16_t offset_mm = 0; // applied to every reading
+
+// moving window
 float ring[WINDOW_SAMPLES];
 uint8_t ringIndex = 0;
 bool ringFilled = false;
 float sumValid = 0.0f;
+float sumSqValid = 0.0f;
 uint8_t countValid = 0;
+float lastSample = NAN;
 
+// lifetime counters
+uint32_t totalSamples = 0;
+uint32_t totalValid = 0;
+uint32_t totalInvalid = 0;
+uint32_t totalTimeouts = 0;
+uint32_t totalInvalid8190 = 0;
 
-
-
-void initVL53() {
-  // I2C already began: Wire.begin(I2C_SDA, I2C_SCL);
-  lox.setTimeout(500);
-  if (!lox.init()) {
-    LOG("VL53L0X init failed\n");
-    while (1) delay(500);
-  }
-
-  // Long-range mode
-  lox.setSignalRateLimit(0.1f);                    // default 0.25 Mcps -> 0.10 increases range
-  lox.setVcselPulsePeriod(VL53L0X::VcselPeriodPreRange, 18);  // default 14
-  lox.setVcselPulsePeriod(VL53L0X::VcselPeriodFinalRange, 14); // default 10
-  lox.setMeasurementTimingBudget(200000);          // 200 ms budget improves range
-
-  LOG("VL53 long-range set\n");
-}
-void addSample(float v) {
-  float old = ring[ringIndex];
-  if (!isnan(old)) { sumValid -= old; if (countValid) countValid--; }
-  ring[ringIndex] = v;
-  if (!isnan(v)) { sumValid += v; countValid++; }
-  ringIndex = (ringIndex + 1) % WINDOW_SAMPLES;
-  if (ringIndex == 0) ringFilled = true;
-}
-
-float getAverage() {
-  if (countValid == 0) return NAN;
-  return sumValid / (float)countValid;
-}
-
-int16_t calibrateOffset(uint16_t ref_mm) {
-  const uint16_t N = 100;
-  uint32_t sum = 0; uint16_t ok = 0;
-  for (uint16_t i = 0; i < N; i++) {
-    uint16_t d = lox.readRangeSingleMillimeters();
-    if (!lox.timeoutOccurred() && d != INVALID_MM) { sum += d; ok++; }
-    delay(10);
-  }
-  if (!ok) { LOG("Cal failed: no valid samples\n"); return INT16_MIN; }
-  float mean = (float)sum / ok;
-  int16_t off = (int16_t)((int32_t)ref_mm - (int32_t)roundf(mean));
-  prefs.putShort("offset", off);
-  offset_mm = off;
-  LOG("Cal done: ref=%u mm, mean=%.0f mm, offset=%d mm (saved)\n", ref_mm, mean, off);
-  return off;
-}
-
-
-void takeSample() {
-  uint16_t d = lox.readRangeSingleMillimeters();
-  if (lox.timeoutOccurred() || d == INVALID_MM) {
-    LOG("Sample invalid (d=%u)\n", d);
-    addSample(NAN);
-    return;
-  }
-  float raw = (float)d;
-  float sample = max(0.0f, raw + offset_mm);
-  LOG("Sample raw=%.0f mm, off=%d -> %.0f mm\n", raw, offset_mm, sample);
-  addSample(sample);
-}
+// stat topics
+String t_stat_last, t_stat_std, t_stat_min, t_stat_max, t_stat_valid_pct;
+String t_cnt_samples, t_cnt_valid, t_cnt_invalid, t_cnt_timeout, t_cnt_8190;
 
 void i2cScan() {
   LOG("I2C scan start\n");
@@ -130,6 +80,93 @@ void i2cScan() {
   LOG("I2C scan done. Found %u device(s)\n", found);
 }
 
+void initVL53() {
+  lox.setTimeout(500);
+  if (!lox.init()) {
+    LOG("VL53L0X init failed\n");
+    while (1) delay(500);
+  }
+  // Long-range mode
+  lox.setSignalRateLimit(0.10f); // default 0.25
+  lox.setVcselPulsePeriod(VL53L0X::VcselPeriodPreRange, 18);  // default 14
+  lox.setVcselPulsePeriod(VL53L0X::VcselPeriodFinalRange, 14); // default 10
+  lox.setMeasurementTimingBudget(200000); // 200 ms
+  LOG("VL53 long-range set\n");
+}
+
+void addSample(float v) {
+  float old = ring[ringIndex];
+  if (!isnan(old)) { sumValid -= old; sumSqValid -= old*old; if (countValid) countValid--; }
+  ring[ringIndex] = v;
+  if (!isnan(v))   { sumValid += v;  sumSqValid += v*v;      countValid++;  }
+  ringIndex = (ringIndex + 1) % WINDOW_SAMPLES;
+  if (ringIndex == 0) ringFilled = true;
+}
+
+float getAverage() {
+  if (countValid == 0) return NAN;
+  return sumValid / (float)countValid;
+}
+
+float getStdDev() {
+  if (countValid <= 1) return NAN;
+  float mean = sumValid / (float)countValid;
+  float var  = (sumSqValid / (float)countValid) - mean*mean;
+  return var > 0 ? sqrtf(var) : 0.0f;
+}
+
+void getMinMax(float &mn, float &mx) {
+  mn = NAN; mx = NAN;
+  for (uint8_t i = 0; i < WINDOW_SAMPLES; i++) {
+    float v = ring[i];
+    if (isnan(v)) continue;
+    if (isnan(mn) || v < mn) mn = v;
+    if (isnan(mx) || v > mx) mx = v;
+  }
+}
+
+int16_t calibrateOffset(uint16_t ref_mm) {
+  const uint16_t N = 100;
+  uint32_t sum = 0; uint16_t ok = 0;
+  for (uint16_t i = 0; i < N; i++) {
+    uint16_t d = lox.readRangeSingleMillimeters();
+    if (!lox.timeoutOccurred() && d != INVALID_MM) { sum += d; ok++; }
+    delay(10);
+  }
+  if (!ok) { LOG("Cal failed: no valid samples\n"); return INT16_MIN; }
+  float mean = (float)sum / ok;
+  int16_t off = (int16_t)((int32_t)ref_mm - (int32_t)lroundf(mean));
+  prefs.putShort("offset", off);
+  offset_mm = off;
+  LOG("Cal done: ref=%u mm, mean=%.0f mm, offset=%d mm (saved)\n", ref_mm, mean, off);
+  return off;
+}
+
+void takeSample() {
+  uint16_t d = lox.readRangeSingleMillimeters();
+  totalSamples++;
+
+  if (lox.timeoutOccurred()) {
+    totalTimeouts++; totalInvalid++;
+    LOG("Sample timeout\n");
+    addSample(NAN);
+    return;
+  }
+  if (d == INVALID_MM) {
+    totalInvalid8190++; totalInvalid++;
+    LOG("Sample invalid (d=%u)\n", d);
+    addSample(NAN);
+    return;
+  }
+
+  float raw = (float)d;
+  float sample = fmaxf(0.0f, raw + offset_mm);
+  lastSample = sample;
+  totalValid++;
+  LOG("Sample raw=%.0f mm, off=%d -> %.0f mm\n", raw, offset_mm, sample);
+  addSample(sample);
+}
+
 void connectWiFi() {
   if (WiFi.status() == WL_CONNECTED) return;
   LOG("WiFi connecting to %s\n", WIFI_SSID);
@@ -137,32 +174,45 @@ void connectWiFi() {
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED) {
-    delay(400);
-    Serial.write('.');
-    if (millis() - t0 > 20000) {
-      LOG("\nWiFi connect timeout\n");
-      t0 = millis();
-    }
+    delay(400); Serial.write('.');
+    if (millis() - t0 > 20000) { LOG("\nWiFi connect timeout\n"); t0 = millis(); }
   }
   LOG("\nWiFi connected. IP: %s RSSI: %d dBm\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
 }
 
-void sendDiscovery() {
+void sendDiscoverySensor(const String &uniq, const String &name,
+                         const String &stat_t, const char* unit,
+                         const char* dev_cla, const char* stat_cla) {
   String payload = "{";
-  payload += "\"name\":\"" + String(DEVICE_ID) + " Distance Avg\",";
-  payload += "\"uniq_id\":\"" + String(DEVICE_ID) + "_distance_avg\",";
-  payload += "\"stat_t\":\"" + topic_state + "\",";
-  payload += "\"unit_of_meas\":\"mm\",";
-  payload += "\"dev_cla\":\"distance\",";
-  payload += "\"stat_cla\":\"measurement\",";
-  payload += "\"avty_t\":\"" + topic_avail + "\",";
-  payload += "\"pl_avail\":\"online\",";
-  payload += "\"pl_not_avail\":\"offline\",";
-  payload += "\"dev\":{\"ids\":[\"" + String(DEVICE_ID) + "\"],\"name\":\"" + String(DEVICE_ID) + "\",\"mf\":\"ST\",\"mdl\":\"VL53L0X\"}";
-  payload += "}";
-  bool ok = mqtt.publish(topic_cfg.c_str(), payload.c_str(), true);
-  LOG("Discovery publish %s (%u bytes)\n", ok ? "ok" : "fail", payload.length());
-  discoverySent = ok;
+  payload += "\"name\":\"" + name + "\",";
+  payload += "\"uniq_id\":\"" + String(DEVICE_ID) + "_" + uniq + "\",";
+  payload += "\"stat_t\":\"" + stat_t + "\",";
+  if (unit && unit[0]) payload += "\"unit_of_meas\":\"" + String(unit) + "\",";
+  if (dev_cla && dev_cla[0]) payload += "\"dev_cla\":\"" + String(dev_cla) + "\",";
+  if (stat_cla && stat_cla[0]) payload += "\"stat_cla\":\"" + String(stat_cla) + "\",";
+  payload += "\"avty_t\":\"" + topic_avail + "\",\"pl_avail\":\"online\",\"pl_not_avail\":\"offline\",";
+  payload += "\"dev\":{\"ids\":[\"" + String(DEVICE_ID) + "\"],\"name\":\"" + String(DEVICE_ID) + "\",\"mf\":\"ST\",\"mdl\":\"VL53L0X\"}}";
+  String cfgTopic = "homeassistant/sensor/" + String(DEVICE_ID) + "_" + uniq + "/config";
+  bool ok = mqtt.publish(cfgTopic.c_str(), payload.c_str(), true);
+  LOG("Discovery %s -> %s\n", uniq.c_str(), ok ? "ok" : "fail");
+}
+
+void sendDiscovery() {
+  // average distance
+  sendDiscoverySensor("distance_avg", "Distance Avg", topic_state, "mm", "distance", "measurement");
+  // window stats
+  sendDiscoverySensor("last_mm",      "Last Distance",     t_stat_last, "mm", "distance", "measurement");
+  sendDiscoverySensor("std_mm",       "Distance StdDev",   t_stat_std,  "mm", "distance", "measurement");
+  sendDiscoverySensor("min_mm",       "Distance Min",      t_stat_min,  "mm", "distance", "measurement");
+  sendDiscoverySensor("max_mm",       "Distance Max",      t_stat_max,  "mm", "distance", "measurement");
+  sendDiscoverySensor("valid_pct",    "Valid % (window)",  t_stat_valid_pct, "%", "", "measurement");
+  // lifetime counters
+  sendDiscoverySensor("samples_total","Samples Total",     t_cnt_samples, "", "", "total_increasing");
+  sendDiscoverySensor("valid_total",  "Valid Total",       t_cnt_valid,   "", "", "total_increasing");
+  sendDiscoverySensor("invalid_total","Invalid Total",     t_cnt_invalid, "", "", "total_increasing");
+  sendDiscoverySensor("timeout_total","Timeout Total",     t_cnt_timeout, "", "", "total_increasing");
+  sendDiscoverySensor("invalid8190_total","Invalid 8190 Total", t_cnt_8190, "", "", "total_increasing");
+  discoverySent = true;
 }
 
 void connectMQTT() {
@@ -182,79 +232,96 @@ void connectMQTT() {
 }
 
 void ensureConnectivity() {
-  if (WiFi.status() != WL_CONNECTED) {
-    LOG("WiFi dropped. Reconnecting\n");
-    connectWiFi();
-  }
-  if (!mqtt.connected()) {
-    LOG("MQTT dropped. Reconnecting\n");
-    connectMQTT();
-  }
+  if (WiFi.status() != WL_CONNECTED) { LOG("WiFi dropped. Reconnecting\n"); connectWiFi(); }
+  if (!mqtt.connected())             { LOG("MQTT dropped. Reconnecting\n"); connectMQTT(); }
   mqtt.loop();
 }
 
-void sampleAndPublishAverage() {
-  // take one reading with offset applied and push to ring
-  takeSample();
-
+void publishStats() {
+  // window stats
   float avg = getAverage();
-  if (isnan(avg)) {
-    bool ok = mqtt.publish(topic_state.c_str(), "NaN", true);
-    LOG("Avg NaN (buffer %u/%u valid). mqtt=%s\n", countValid, WINDOW_SAMPLES, ok ? "ok" : "fail");
-  } else {
-    char buf[24];
-    dtostrf(avg, 0, 1, buf);
-    bool ok = mqtt.publish(topic_state.c_str(), buf, true);
-    LOG("Publish avg: %s mm | valid=%u/%u | mqtt=%s\n",
-        buf, countValid, WINDOW_SAMPLES, ok ? "ok" : "fail");
-  }
+  float sd  = getStdDev();
+  float mn, mx; getMinMax(mn, mx);
+  float denom = ringFilled ? WINDOW_SAMPLES : ringIndex;
+
+  if (!isnan(lastSample)) { char b[24]; dtostrf(lastSample, 0, 1, b); mqtt.publish(t_stat_last.c_str(), b, true); }
+  if (!isnan(sd))         { char b[24]; dtostrf(sd,        0, 1, b); mqtt.publish(t_stat_std.c_str(),  b, true); }
+  if (!isnan(mn))         { char b[24]; dtostrf(mn,        0, 1, b); mqtt.publish(t_stat_min.c_str(),  b, true); }
+  if (!isnan(mx))         { char b[24]; dtostrf(mx,        0, 1, b); mqtt.publish(t_stat_max.c_str(),  b, true); }
+  if (denom > 0)          { char b[24]; dtostrf(100.0f * countValid / denom, 0, 1, b); mqtt.publish(t_stat_valid_pct.c_str(), b, true); }
+  else                    { mqtt.publish(t_stat_valid_pct.c_str(), "NaN", true); }
+
+  // lifetime counters
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%u", totalSamples);     mqtt.publish(t_cnt_samples.c_str(), buf, true);
+  snprintf(buf, sizeof(buf), "%u", totalValid);       mqtt.publish(t_cnt_valid.c_str(),   buf, true);
+  snprintf(buf, sizeof(buf), "%u", totalInvalid);     mqtt.publish(t_cnt_invalid.c_str(), buf, true);
+  snprintf(buf, sizeof(buf), "%u", totalTimeouts);    mqtt.publish(t_cnt_timeout.c_str(), buf, true);
+  snprintf(buf, sizeof(buf), "%u", totalInvalid8190); mqtt.publish(t_cnt_8190.c_str(),    buf, true);
+
+  // also publish average to main state
+  if (isnan(avg)) mqtt.publish(topic_state.c_str(), "NaN", true);
+  else { char b[24]; dtostrf(avg, 0, 1, b); mqtt.publish(topic_state.c_str(), b, true); }
 }
 
+void sampleAndPublishAverage() {
+  takeSample();      // updates window + counters
+  publishStats();    // publishes avg + stats
+}
 
 void setup() {
-  Serial.begin(115200);
-  delay(200);
+  Serial.begin(115200); delay(200);
   LOG("\nBoot %s\n", DEVICE_ID);
 
   prefs.begin("vl53", false);
   offset_mm = prefs.getShort("offset", 0);
   LOG("Offset loaded: %d mm\n", offset_mm);
 
-  // init ring with NaN
   for (uint8_t i = 0; i < WINDOW_SAMPLES; i++) ring[i] = NAN;
 
   Wire.begin(I2C_SDA, I2C_SCL);
   i2cScan();
   initVL53();
 
-  topic_state = String("sensors/") + DEVICE_ID + "/distance_avg";
-  topic_avail = String("sensors/") + DEVICE_ID + "/status";
-  topic_cfg   = String("homeassistant/sensor/") + DEVICE_ID + "_distance_avg/config";
+  topic_state = "sensors/" + String(DEVICE_ID) + "/distance_avg";
+  topic_avail = "sensors/" + String(DEVICE_ID) + "/status";
 
-  LOG("Topics:\n  state: %s\n  avail: %s\n  cfg  : %s\n",
-      topic_state.c_str(), topic_avail.c_str(), topic_cfg.c_str());
+  t_stat_last      = "sensors/" + String(DEVICE_ID) + "/stats/last_mm";
+  t_stat_std       = "sensors/" + String(DEVICE_ID) + "/stats/std_mm";
+  t_stat_min       = "sensors/" + String(DEVICE_ID) + "/stats/min_mm";
+  t_stat_max       = "sensors/" + String(DEVICE_ID) + "/stats/max_mm";
+  t_stat_valid_pct = "sensors/" + String(DEVICE_ID) + "/stats/valid_pct";
 
-  mqtt.setBufferSize(512);
+  t_cnt_samples    = "sensors/" + String(DEVICE_ID) + "/stats/samples_total";
+  t_cnt_valid      = "sensors/" + String(DEVICE_ID) + "/stats/valid_total";
+  t_cnt_invalid    = "sensors/" + String(DEVICE_ID) + "/stats/invalid_total";
+  t_cnt_timeout    = "sensors/" + String(DEVICE_ID) + "/stats/timeout_total";
+  t_cnt_8190       = "sensors/" + String(DEVICE_ID) + "/stats/invalid8190_total";
+
+  mqtt.setBufferSize(1024);
 
   connectWiFi();
   connectMQTT();
-LOG("VL53L0X ready (Pololu)\n");
+
+  LOG("VL53L0X ready (Pololu)\n");
 }
 
 void loop() {
   ensureConnectivity();
-  unsigned long now = millis();
-    if (Serial.available()) {
-    String s = Serial.readStringUntil('\n');
-    s.trim();
-    if (s.startsWith("CAL")) {                 // e.g. send:  CAL 200
+
+  if (Serial.available()) {
+    String s = Serial.readStringUntil('\n'); s.trim();
+    if (s.startsWith("CAL")) {               // e.g. "CAL 200"
       uint16_t ref = (uint16_t)s.substring(3).toInt();
       calibrateOffset(ref);
     } else if (s.equalsIgnoreCase("OFFSET?")) {
       LOG("Offset=%d mm\n", offset_mm);
     }
   }
+
+  unsigned long now = millis();
   if (now - lastPub >= PUBLISH_INTERVAL_MS) {
+    if (!discoverySent) sendDiscovery(); // ensure configs exist before first values
     sampleAndPublishAverage();
     lastPub = now;
   }
