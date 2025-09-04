@@ -1,5 +1,6 @@
 // ESP32 + VL53L0X -> MQTT (Home Assistant discovery)
 // Boards: ESP32 using Arduino core
+// Libs: "VL53L0X by Pololu", "PubSubClient"
 // Wiring: VL53L0X to ESP32 3V3, GND, SDA=21, SCL=22
 
 #include <WiFi.h>
